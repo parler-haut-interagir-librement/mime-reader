@@ -16,13 +16,18 @@ use Phil\MimeReader\Internal\TransferDecoder;
  * for them.
  *
  * It never throws on a message: what it cannot read is kept as text, and what lies beyond the limits is not read and
- * marks its part incomplete. It keeps no state between calls.
+ * marks its part incomplete, as does a structure that another reader could read otherwise and find an attachment in.
+ * It keeps no state between calls.
  */
 final readonly class MimeReader
 {
     private const array MESSAGE_TYPES = ['message/rfc822', 'message/global'];
 
     private const array ENCODED = ['base64', 'quoted-printable'];
+
+    private const array ENCODINGS = ['', '7bit', '8bit', 'binary', ...self::ENCODED];
+
+    private const array STRUCTURE = ['Content-Type', 'Content-Disposition', 'Content-Transfer-Encoding'];
 
     public function __construct(
         private Limits $limits = new Limits(),
@@ -57,16 +62,30 @@ final readonly class MimeReader
     {
         $budget->take();
         [$headerEnd, $bodyStart] = $this->headerEnd($source, $start, $end);
+
+        if ($headerEnd - $start > $this->limits->maxHeaderBytes) {
+            $incomplete = true;
+            $headerEnd = $this->lastFieldEnd($source, $start, $start + $this->limits->maxHeaderBytes);
+        }
+
         $headers = Headers::parse(substr($source, $start, $headerEnd - $start), $this->limits->maxHeaders);
         $contentType = HeaderValue::parse($headers->get('Content-Type') ?? '', $this->limits->maxParameters);
-        $type = strtolower($contentType->value);
-        $type = 1 === preg_match('/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/', $type) ? $type : $defaultType;
+        $given = strtolower($contentType->value);
+        $valid = 1 === preg_match('/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/', $given);
+        $type = $valid ? $given : $defaultType;
 
         $parameters = $contentType->parameters;
-        $encoding = strtolower($headers->get('Content-Transfer-Encoding') ?? '');
+        $encoding = strtolower(HeaderValue::parse($headers->get('Content-Transfer-Encoding') ?? '')->value);
         $boundary = $parameters['boundary'] ?? '';
-        $container = (str_starts_with($type, 'multipart/') && 1 === preg_match('/^[ -~]{1,200}$/', $boundary))
-            || \in_array($type, self::MESSAGE_TYPES, true);
+        $multipart = str_starts_with($type, 'multipart/');
+        $splittable = $multipart && 1 === preg_match('/^[ -~]{1,200}$/', $boundary);
+        $container = $splittable || \in_array($type, self::MESSAGE_TYPES, true);
+        $incomplete = $incomplete || $headers->incomplete || $contentType->incomplete
+            || $this->hasUncertainStructure($headers)
+            || (!$valid && 1 === preg_match('/^(?:multipart|message)/', $given))
+            || $multipart !== $splittable
+            || 'message/partial' === $type
+            || !\in_array($encoding, self::ENCODINGS, true);
         $leaf = static fn (bool $cut, array $parts = [], ?Part $message = null): Part => Part::read($headers, $type, $parameters, $encoding, $source, $bodyStart, $end - $bodyStart, $parts, $message, $cut);
 
         if (!$container) {
@@ -82,12 +101,14 @@ final readonly class MimeReader
             ? $this->decoded($source, $bodyStart, $end, $encoding)
             : [$source, $bodyStart, $end];
 
-        if (!str_starts_with($type, 'multipart/')) {
+        if (!$multipart) {
             return $leaf($incomplete, [], $this->part($inner, $innerStart, $innerEnd, $depth + 1, $budget, 'text/plain', false));
         }
 
         $children = [];
-        $ranges = $this->bodies($inner, $innerStart, $innerEnd, '--'.$boundary, $budget->left() + 1);
+        [$ranges, $reopened] = $this->bodies($inner, $innerStart, $innerEnd, '--'.$boundary, $budget->left() + 1);
+        $blank = strspn($inner, " \t\r\n", $innerStart, $innerEnd - $innerStart) === $innerEnd - $innerStart;
+        $incomplete = $incomplete || $reopened || ([] === $ranges && !$blank);
 
         foreach ($ranges as [$childStart, $childEnd]) {
             if (!$budget->available()) {
@@ -100,6 +121,22 @@ final readonly class MimeReader
         }
 
         return $leaf($incomplete, $children);
+    }
+
+    /**
+     * Whether a field that says how to read the part is given twice with different values, or its disposition cannot be
+     * read whole.
+     */
+    private function hasUncertainStructure(Headers $headers): bool
+    {
+        foreach (self::STRUCTURE as $name) {
+            if (\count(array_unique($headers->all($name))) > 1) {
+                return true;
+            }
+        }
+
+        // Part reads its disposition again with the default limit, whatever the limit here.
+        return $headers->parameterized('Content-Disposition', min(32, $this->limits->maxParameters))->incomplete ?? false;
     }
 
     /**
@@ -127,6 +164,19 @@ final readonly class MimeReader
     }
 
     /**
+     * Where the last field that ends whole at `$end` or before ends, its folded lines included: a field cut in the
+     * middle, such as a boundary, would be read as another value.
+     */
+    private function lastFieldEnd(string $source, int $start, int $end): int
+    {
+        while ($end > $start && ("\n" !== $source[$end - 1] || ' ' === $source[$end] || "\t" === $source[$end])) {
+            --$end;
+        }
+
+        return $end;
+    }
+
+    /**
      * @return array{string, int, int}
      */
     private function decoded(string $source, int $start, int $end, string $encoding): array
@@ -142,47 +192,63 @@ final readonly class MimeReader
     /**
      * The ranges between the delimiter lines of a multipart, without its preamble and epilogue, at most `$limit`. A
      * delimiter counts at the start of a line followed by nothing but spaces; the line break before it belongs to it. A
-     * multipart whose closing line is missing ends with its text.
+     * multipart whose closing line is missing ends with its text. The second value says whether a delimiter opens
+     * another part after the closing line, which some readers show.
      *
      * @param non-empty-string $delimiter
      *
-     * @return list<array{int, int}>
+     * @return array{list<array{int, int}>, bool}
      */
     private function bodies(string $source, int $start, int $end, string $delimiter, int $limit): array
     {
         $ranges = [];
         $current = null;
-        $at = $start;
+        $closed = false;
+        $length = \strlen($delimiter);
+        // Only the start of the body may open a delimiter line without a line break before it.
+        $found = Bytes::find($source, $delimiter, $start, min($end, $start + $length))
+            ?? $this->nextDelimiter($source, $delimiter, $start, $end);
 
-        while (\count($ranges) < $limit && null !== ($found = Bytes::find($source, $delimiter, $at, $end))) {
-            $after = $found + \strlen($delimiter);
-            $lineEnd = Bytes::find($source, "\n", $after, $end) ?? $end;
-            $rest = rtrim(substr($source, $after, $lineEnd - $after), " \t\r");
-            $closing = '--' === $rest;
-            $at = min($lineEnd + 1, $end);
+        while (\count($ranges) < $limit && null !== $found) {
+            $after = $found + $length;
+            $closing = '--' === substr($source, $after, 2);
+            $after += $closing ? 2 : 0;
+            $lineEnd = $after + strspn($source, " \t\r", $after);
 
-            if (($found > $start && "\n" !== $source[$found - 1]) || ('' !== $rest && !$closing)) {
-                $at = $found + 1;
+            if ($lineEnd >= $end || "\n" === $source[$lineEnd]) {
+                if (null !== $current) {
+                    $partEnd = $found - 1 - ("\r" === $source[$found - 2] ? 1 : 0);
+                    $ranges[] = [$current, max($current, $partEnd)];
+                }
 
-                continue;
+                if ($closed && !$closing) {
+                    return [$ranges, true];
+                }
+
+                $closed = $closed || $closing;
+                $current = $closing ? null : min($lineEnd + 1, $end);
             }
 
-            if (null !== $current) {
-                $partEnd = $found - 1 - ("\r" === $source[$found - 2] ? 1 : 0);
-                $ranges[] = [$current, max($current, $partEnd)];
-            }
-
-            if ($closing) {
-                return $ranges;
-            }
-
-            $current = $at;
+            $found = $this->nextDelimiter($source, $delimiter, $lineEnd, $end);
         }
 
         if (null !== $current && \count($ranges) < $limit) {
             $ranges[] = [$current, $end];
         }
 
-        return $ranges;
+        return [$ranges, false];
+    }
+
+    /**
+     * The next delimiter that follows a line break. Looking for both together passes over the delimiters inside a line
+     * without reading that line again for each of them.
+     *
+     * @param non-empty-string $delimiter
+     */
+    private function nextDelimiter(string $source, string $delimiter, int $from, int $end): ?int
+    {
+        $break = Bytes::find($source, "\n".$delimiter, $from, $end);
+
+        return null === $break ? null : $break + 1;
     }
 }

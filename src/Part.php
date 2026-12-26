@@ -21,7 +21,8 @@ final readonly class Part
      * @param array<string, string> $parameters the parameters of its type, by name in lowercase
      * @param string                $encoding   its transfer encoding in lowercase, empty when none is given
      * @param list<Part>            $parts
-     * @param bool                  $incomplete whether a limit cut this part: octets, depth or parts left unread
+     * @param bool                  $incomplete whether a limit cut this part, or its structure can be read in several ways:
+     *                                          another reader could find in it what this one does not
      */
     private function __construct(
         public Headers $headers,
@@ -250,18 +251,15 @@ final readonly class Part
     public function fieldGroups(int $groups = 1000, int $fields = 500): array
     {
         $read = [];
+        $content = $this->content();
+        $length = \strlen($content);
 
-        $texts = preg_split('/\r?\n[ \t]*\r?\n/', $this->content());
-
-        foreach (false === $texts ? [] : $texts as $text) {
-            $headers = Headers::parse($text, $fields);
+        for ($at = 0; $at < $length && \count($read) < $groups; $at = $end + \strlen($separator)) {
+            [$separator, $end] = 1 === preg_match('/\r?\n[ \t]*\r?\n+/', $content, $match, \PREG_OFFSET_CAPTURE, $at) ? $match[0] : ['', $length];
+            $headers = Headers::parse(substr($content, $at, $end - $at), $fields);
 
             if ([] !== $headers->fields) {
                 $read[] = $headers;
-            }
-
-            if (\count($read) >= $groups) {
-                break;
             }
         }
 

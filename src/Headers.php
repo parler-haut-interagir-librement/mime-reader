@@ -13,10 +13,14 @@ use Phil\MimeReader\Internal\EncodedWords;
 final readonly class Headers
 {
     /**
-     * @param list<array{string, string}> $fields each name as written and its value
+     * @param list<array{string, string}> $fields     each name as written and its value
+     * @param bool                        $incomplete whether lines past the limit were left unread, or a carriage
+     *                                                return alone, which some readers take for a line break, stands in
+     *                                                the lines
      */
     public function __construct(
         public array $fields = [],
+        public bool $incomplete = false,
     ) {
     }
 
@@ -29,8 +33,15 @@ final readonly class Headers
         $fields = [];
         $name = null;
         $value = '';
+        $length = \strlen($text);
+        $incomplete = 1 === preg_match('/\r(?!\n)/', $text);
 
-        foreach (explode("\n", str_replace("\r\n", "\n", $text)) as $line) {
+        for ($at = 0; $at < $length; $at = $end + 1) {
+            $end = strpos($text, "\n", $at);
+            $end = false === $end ? $length : $end;
+            $line = substr($text, $at, $end - $at);
+            $line = str_ends_with($line, "\r") ? substr($line, 0, -1) : $line;
+
             if (null !== $name && '' !== $line && (' ' === $line[0] || "\t" === $line[0])) {
                 $value .= $line;
 
@@ -42,11 +53,16 @@ final readonly class Headers
                 $name = null;
             }
 
-            $colon = strpos($line, ':');
+            if (\count($fields) >= $limit) {
+                $incomplete = true;
 
-            if (false !== $colon && \count($fields) < $limit && 1 === preg_match('/^[!-9;-~]+$/', substr($line, 0, $colon))) {
-                $name = substr($line, 0, $colon);
-                $value = substr($line, $colon + 1);
+                break;
+            }
+
+            // White space before the colon is obsolete, but still to be read (RFC 5322, section 4.5).
+            if (1 === preg_match('/^([!-9;-~]++)[ \t]*+:/', $line, $match)) {
+                $name = $match[1];
+                $value = substr($line, \strlen($match[0]));
             }
         }
 
@@ -54,7 +70,7 @@ final readonly class Headers
             $fields[] = [$name, trim($value)];
         }
 
-        return new self($fields);
+        return new self($fields, $incomplete);
     }
 
     /**

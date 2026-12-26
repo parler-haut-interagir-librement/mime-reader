@@ -1,5 +1,7 @@
 # phil/mime-reader
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/parler-haut-interagir-librement/mime-reader/badge)](https://scorecard.dev/viewer/?uri=github.com/parler-haut-interagir-librement/mime-reader)
+
 **Internet messages read with their MIME structure, safely, whatever the sender wrote.**
 
 phil/mime-reader reads a raw email — as a bounce mailbox, an inbound address or an archive receives it — into a tree
@@ -14,7 +16,7 @@ decoded whole. File names are proposed without any directory or control characte
 
 The reader is made for hostile input. It never throws on a message: what it cannot read is kept as text. The octets
 read, the nesting, the number of parts, the header fields of a part and the parameters of a field are bounded by
-`Limits`, the part a limit cuts is marked incomplete, and every search stays inside its part, so that the time spent
+`Limits`, the part a limit cuts, or that another program could read otherwise, is marked incomplete, and every search stays inside its part, so that the time spent
 grows with the octets of the message. Nothing in a message is run, fetched or unserialized.
 
 It is a plain PHP library with no dependency beyond `ext-iconv`, `ext-mbstring` and `ext-sodium`.
